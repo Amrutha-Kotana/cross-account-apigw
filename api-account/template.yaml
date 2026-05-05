@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: "API Account - Private API Gateway with cross-account VPC Link"
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet::Id
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet::Id
+  ServiceEndpointServiceName:
+    Type: String
+    Description: "Endpoint service name from the service account (com.amazonaws.vpce.region.vpce-svc-xxx)"
+
+Resources:
+  # ============================================================
+  # VPC Endpoint to connect to Service Account via PrivateLink
+  # ============================================================
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for VPC endpoint to service account
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  ServiceVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Ref ServiceEndpointServiceName
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref EndpointSecurityGroup
+
+  # ============================================================
+  # NLB targeting VPC Endpoint ENIs (for VPC Link)
+  # ============================================================
+  ApiNLB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: api-gateway-nlb
+      Scheme: internal
+      Type: network
+      Subnets:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  ApiNLBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: endpoint-targets
+      TargetType: ip
+      Port: 80
+      Protocol: TCP
+      VpcId: !Ref VpcId
+      # NOTE: After deployment, register the VPC Endpoint ENI IPs as targets
+
+  ApiNLBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApiNLB
+      Port: 80
+      Protocol: TCP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiNLBTargetGroup
+
+  # ============================================================
+  # VPC Link (connects API Gateway to NLB)
+  # ============================================================
+  VpcLink:
+    Type: AWS::ApiGateway::VpcLink
+    Properties:
+      Name: cross-account-vpc-link
+      TargetArns:
+        - !Ref ApiNLB
+
+  # ============================================================
+  # VPC Endpoint for Private API Gateway access
+  # ============================================================
+  ApiGatewayVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.execute-api"
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref ApiEndpointSecurityGroup
+      PrivateDnsEnabled: true
+
+  ApiEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for API Gateway VPC endpoint
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  # ============================================================
+  # Private REST API
+  # ============================================================
+  PrivateApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: cross-account-private-api
+      EndpointConfiguration:
+        Types:
+          - PRIVATE
+        VpcEndpointIds:
+          - !Ref ApiGatewayVpcEndpoint
+      Policy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: execute-api:Invoke
+            Resource: "execute-api:/*"
+            Condition:
+              StringEquals:
+                aws:sourceVpce: !Ref ApiGatewayVpcEndpoint
+
+  # API Resource and Method
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PrivateApi
+      ParentId: !GetAtt PrivateApi.RootResourceId
+      PathPart: "{proxy+}"
+
+  ApiMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PrivateApi
+      ResourceId: !Ref ApiResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: "http://nlb-dns-placeholder/{proxy}"
+        ConnectionType: VPC_LINK
+        ConnectionId: !Ref VpcLink
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: ApiMethod
+    Properties:
+      RestApiId: !Ref PrivateApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref PrivateApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+
+Outputs:
+  PrivateApiEndpoint:
+    Description: "Private API endpoint (accessible only from within VPC)"
+    Value: !Sub "https://${PrivateApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  VpcLinkId:
+    Description: VPC Link ID
+    Value: !Ref VpcLink
+  ApiGatewayVpcEndpointId:
+    Description: API Gateway VPC Endpoint
+    Value: !Ref ApiGatewayVpcEndpoint
